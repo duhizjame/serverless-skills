@@ -74,16 +74,52 @@ variable "skills_keys" {
   }
 }
 
+variable "skills_prefix" {
+  description = <<-EOT
+    S3 mode: serve every <prefix><name>.tar.gz in the bucket, one skill set
+    each, listed again on every refresh, so adding or deleting a tarball adds
+    or removes its skill set without a redeploy. Rules as for skills_keys, which
+    must stay empty. Use the same value in terraform/bootstrap, whose GitLab
+    role may then upload any tarball under it. Null (default): skills_keys or
+    skills_key. Suggested: "skillsets/".
+  EOT
+  type        = string
+  default     = null
+  validation {
+    # try: the functions fail on null, and || does not short-circuit.
+    condition = var.skills_prefix == null || try(
+      endswith(var.skills_prefix, "/") && length(var.skills_prefix) > 1 &&
+      !startswith(var.skills_prefix, "/") && var.skills_prefix == trimspace(var.skills_prefix),
+      false
+    )
+    error_message = "skills_prefix must be null or a key prefix such as \"skillsets/\": ending in /, not starting with /, without surrounding spaces."
+  }
+  validation {
+    condition     = var.skills_prefix == null || length(var.skills_keys) == 0
+    error_message = "Set only one of skills_prefix and skills_keys."
+  }
+}
+
 variable "skills_refresh_secs" {
   description = "S3 mode: minimum seconds between update checks (0 = cold start only)."
   type        = number
   default     = 60
+
+  validation {
+    condition     = var.skills_refresh_secs >= 0 && var.skills_refresh_secs == floor(var.skills_refresh_secs)
+    error_message = "skills_refresh_secs must be a whole number, 0 or above."
+  }
 }
 
 variable "skills_refresh_wait_ms" {
   description = "S3 mode: how long a request waits for a running update before using the current skills."
   type        = number
   default     = 300
+
+  validation {
+    condition     = var.skills_refresh_wait_ms >= 0 && var.skills_refresh_wait_ms == floor(var.skills_refresh_wait_ms)
+    error_message = "skills_refresh_wait_ms must be a whole number, 0 or above."
+  }
 }
 
 variable "skills_max_mb" {
@@ -92,7 +128,8 @@ variable "skills_max_mb" {
   default     = null
 
   validation {
-    condition     = var.skills_max_mb == null || (var.skills_max_mb > 0 && var.skills_max_mb == floor(var.skills_max_mb))
+    # Not `||`: before Terraform 1.12 it evaluates both sides, and null > 0 is an error.
+    condition     = var.skills_max_mb == null ? true : (var.skills_max_mb > 0 && var.skills_max_mb == floor(var.skills_max_mb))
     error_message = "skills_max_mb must be null or a whole number above 0."
   }
 }

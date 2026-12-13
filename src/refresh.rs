@@ -9,6 +9,9 @@
 //! [`Snapshot`] off to the side, checks that its skill sets can be served
 //! together, and swaps it in as a whole. A version that does not pass is never
 //! recorded, so the archive is fetched again at the next round.
+//!
+//! With a [`Discovery`], each round first asks it which archives exist. A new
+//! one is admitted like any late archive; one that is gone leaves the catalog.
 
 use std::{
     fs,
@@ -25,9 +28,12 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     catalog::{Catalog, DirGuard, Origin, Pending, Skillset, Snapshot},
-    source::{Fetched, SkillSource},
+    source::{Discovery, Fetched, SkillSource},
     validate::{self, Limits},
 };
+
+/// Most archives one server may serve: bounds the fan-out of a round.
+pub const MAX_ARCHIVES: usize = 16;
 
 /// Timing knobs for [`Refresher`].
 #[derive(Debug, Clone)]
@@ -37,8 +43,12 @@ pub struct RefreshConfig {
     /// How long a request waits for an in-flight refresh before using the
     /// current skills.
     pub wait: Duration,
-    /// Upper bound for one refresh (fetch + reload).
+    /// How long one refresh waits for its archives (list + fetch + reload). One that
+    /// is not done by then counts as failed and does not hold back the others.
     pub task_timeout: Duration,
+    /// How long the cold start waits for its archives (list + fetch + load). One that
+    /// is not done by then is left pending. Keep it below the Lambda timeout.
+    pub start_timeout: Duration,
 }
 
 /// Where archives are unpacked and what they may take together.
@@ -66,7 +76,9 @@ impl ArchiveConfig {
 /// Keeps a [`Catalog`] in sync with its [`SkillSource`]s, driven by requests.
 pub struct Refresher {
     catalog: Arc<Catalog>,
-    sources: Vec<Arc<dyn SkillSource>>,
+    /// Lists the archives again before each round. `None`: they are fixed.
+    discovery: Option<Arc<dyn Discovery>>,
+    slots: Mutex<Slots>,
     archives: ArchiveConfig,
     config: RefreshConfig,
     state: Mutex<RefreshState>,
@@ -75,6 +87,20 @@ pub struct Refresher {
 struct RefreshState {
     last_start: Instant,
     inflight: Option<watch::Receiver<bool>>,
+}
+
+/// A source and the slot that names it while it exists.
+#[derive(Clone)]
+struct Slotted {
+    slot: usize,
+    source: Arc<dyn SkillSource>,
+}
+
+/// The current sources, sorted by slot, and the next unused slot. A slot is
+/// never reused, so a removed archive and a new one are never confused.
+struct Slots {
+    list: Vec<Slotted>,
+    next: usize,
 }
 
 /// One source's answer in a round, already loaded.
@@ -90,21 +116,59 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 impl Refresher {
     /// Fetch every archive and serve what loads.
     ///
-    /// An archive that cannot be fetched is left pending and retried by later
-    /// refreshes. An archive that fetches but is not valid, or archives that
-    /// cannot be served together, fail the start. So does a start where no
-    /// archive could be fetched.
+    /// An archive that cannot be fetched, or is not loaded within
+    /// `start_timeout`, is left pending and retried by later refreshes. An
+    /// archive that fetches but is not valid, or archives that cannot be served
+    /// together, fail the start. So does a start where no archive could be
+    /// fetched.
     pub async fn start(
         sources: Vec<Arc<dyn SkillSource>>,
         archives: ArchiveConfig,
         config: RefreshConfig,
     ) -> anyhow::Result<(Arc<Catalog>, Arc<Self>)> {
+        let deadline = deadline_in(config.start_timeout);
+        Self::begin(sources, None, archives, config, deadline).await
+    }
+
+    /// Like [`Refresher::start`], with the archives `discovery` lists now, and
+    /// lists again before each refresh. A listing that fails, is empty or has
+    /// more than [`MAX_ARCHIVES`] fails the start.
+    pub async fn discover(
+        discovery: Arc<dyn Discovery>,
+        archives: ArchiveConfig,
+        config: RefreshConfig,
+    ) -> anyhow::Result<(Arc<Catalog>, Arc<Self>)> {
+        let deadline = deadline_in(config.start_timeout);
+        let id = discovery.id();
+        let sources = list(discovery.as_ref(), deadline)
+            .await
+            .with_context(|| format!("listing {id}"))?;
+        anyhow::ensure!(!sources.is_empty(), "no skill archive found under {id}");
+        anyhow::ensure!(
+            sources.len() <= MAX_ARCHIVES,
+            "{id} holds more than {MAX_ARCHIVES} skill archives"
+        );
+        Self::begin(sources, Some(discovery), archives, config, deadline).await
+    }
+
+    async fn begin(
+        sources: Vec<Arc<dyn SkillSource>>,
+        discovery: Option<Arc<dyn Discovery>>,
+        archives: ArchiveConfig,
+        config: RefreshConfig,
+        deadline: Instant,
+    ) -> anyhow::Result<(Arc<Catalog>, Arc<Self>)> {
         anyhow::ensure!(!sources.is_empty(), "no skill archive configured");
+        let slots: Vec<Slotted> = sources
+            .into_iter()
+            .enumerate()
+            .map(|(slot, source)| Slotted { slot, source })
+            .collect();
         let _ = fs::remove_dir_all(&archives.work_root);
         fs::create_dir_all(&archives.work_root)
             .with_context(|| format!("creating {}", archives.work_root.display()))?;
 
-        let fetched = fetch_all(&sources, &archives, &[]).await;
+        let fetched = fetch_all(&slots, &archives, &[], deadline).await;
         let mut sets = Vec::new();
         let mut pending: Vec<Pending> = Vec::new();
         for Archive { slot, id, loaded } in fetched {
@@ -122,7 +186,8 @@ impl Refresher {
                 Loaded::Invalid(e) => return Err(e.context(format!("loading {id}"))),
             }
         }
-        for (slot, source) in sources.iter().enumerate() {
+        for Slotted { slot, source } in &slots {
+            let slot = *slot;
             if !sets.iter().any(|s| s.slot == slot) && !pending.iter().any(|p| p.slot == slot) {
                 pending.push(Pending {
                     slot,
@@ -145,7 +210,11 @@ impl Refresher {
         log_loaded(&catalog.snapshot());
         let refresher = Arc::new(Self {
             catalog: catalog.clone(),
-            sources,
+            discovery,
+            slots: Mutex::new(Slots {
+                next: slots.len(),
+                list: slots,
+            }),
             archives,
             config,
             state: Mutex::new(RefreshState {
@@ -180,10 +249,7 @@ impl Refresher {
     }
 
     async fn run(self: Arc<Self>, done: watch::Sender<bool>) {
-        let outcome = tokio::time::timeout(self.config.task_timeout, self.round()).await;
-        if outcome.is_err() {
-            tracing::warn!("skills refresh timed out");
-        }
+        self.round().await;
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -191,11 +257,91 @@ impl Refresher {
         done.send_replace(true);
     }
 
-    /// One refresh: fetch, load, check, swap.
+    /// The sources for this round: listed again when there is a discovery. A
+    /// listing that fails, is not done by `deadline`, is empty or is too long
+    /// keeps the current sources.
+    async fn relist(&self, deadline: Instant) -> Vec<Slotted> {
+        let current = self.lock_slots().list.clone();
+        let Some(discovery) = &self.discovery else {
+            return current;
+        };
+        let found = match list(discovery.as_ref(), deadline).await {
+            Ok(found) if found.is_empty() => {
+                tracing::warn!(
+                    discovery = %discovery.id(),
+                    "no skill archive listed; keeping the current ones"
+                );
+                return current;
+            }
+            Ok(found) if found.len() > MAX_ARCHIVES => {
+                tracing::warn!(
+                    discovery = %discovery.id(),
+                    "more than {MAX_ARCHIVES} skill archives listed; keeping the current ones"
+                );
+                return current;
+            }
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(
+                    discovery = %discovery.id(),
+                    error = format!("{e:#}"),
+                    "listing skill archives failed; keeping the current ones"
+                );
+                return current;
+            }
+        };
+        let mut slots = self.lock_slots();
+        let mut list: Vec<Slotted> = Vec::with_capacity(found.len());
+        for source in found {
+            let id = source.id();
+            if list.iter().any(|s| s.source.id() == id) {
+                continue;
+            }
+            match current.iter().find(|s| s.source.id() == id) {
+                Some(kept) => list.push(kept.clone()),
+                None => {
+                    let slot = slots.next;
+                    slots.next += 1;
+                    tracing::info!(slot, archive = %id, "skill archive found");
+                    list.push(Slotted { slot, source });
+                }
+            }
+        }
+        for gone in current
+            .iter()
+            .filter(|c| !list.iter().any(|s| s.slot == c.slot))
+        {
+            tracing::info!(slot = gone.slot, archive = %gone.source.id(), "skill archive removed");
+        }
+        list.sort_by_key(|s| s.slot);
+        slots.list.clone_from(&list);
+        list
+    }
+
+    fn lock_slots(&self) -> std::sync::MutexGuard<'_, Slots> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One refresh: list, fetch, load, check, swap.
     async fn round(&self) {
         let snapshot = self.catalog.snapshot();
-        let live = &snapshot.sets;
-        let fetched = fetch_all(&self.sources, &self.archives, live).await;
+        let deadline = deadline_in(self.config.task_timeout);
+        let slots = self.relist(deadline).await;
+        let id_of = |slot: usize| {
+            slots
+                .iter()
+                .find(|s| s.slot == slot)
+                .map_or_else(String::new, |s| s.source.id())
+        };
+        // What is served, less the archives that are gone.
+        let live: Vec<Arc<Skillset>> = snapshot
+            .sets
+            .iter()
+            .filter(|set| slots.iter().any(|s| s.slot == set.slot))
+            .cloned()
+            .collect();
+        let removed = live.len() != snapshot.sets.len();
+        let fetched = fetch_all(&slots, &self.archives, &live, deadline).await;
 
         let mut updates = Vec::new();
         let mut errors: Vec<Pending> = Vec::new();
@@ -211,11 +357,11 @@ impl Refresher {
                 }),
             }
         }
-        let merged = merge(live, updates, &self.archives.limits());
+        let merged = merge(&live, updates, &self.archives.limits());
         for rejection in merged.rejected {
             errors.push(Pending {
                 slot: rejection.slot,
-                id: self.sources[rejection.slot].id(),
+                id: id_of(rejection.slot),
                 error: rejection.reason,
             });
         }
@@ -224,7 +370,9 @@ impl Refresher {
         }
 
         let now_live: Vec<usize> = merged.sets.iter().map(|s| s.slot).collect();
-        let pending: Vec<Pending> = (0..self.sources.len())
+        let pending: Vec<Pending> = slots
+            .iter()
+            .map(|s| s.slot)
             .filter(|slot| !now_live.contains(slot))
             .map(|slot| {
                 let error = errors
@@ -240,13 +388,16 @@ impl Refresher {
                     });
                 Pending {
                     slot,
-                    id: self.sources[slot].id(),
+                    id: id_of(slot),
                     error: error.unwrap_or_else(|| "not fetched yet".into()),
                 }
             })
             .collect();
-        let pending_changed = pending.len() != snapshot.pending.len();
-        if merged.changed || pending_changed {
+        let pending_changed = !pending
+            .iter()
+            .map(|p| p.slot)
+            .eq(snapshot.pending.iter().map(|p| p.slot));
+        if merged.changed || removed || pending_changed {
             let next = Snapshot::new(merged.sets, pending);
             log_loaded_changes(&snapshot, &next);
             self.catalog.swap(next);
@@ -256,13 +407,32 @@ impl Refresher {
     }
 }
 
+/// `after` from now, or a year from now if that overflows.
+fn deadline_in(after: Duration) -> Instant {
+    const YEAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    let now = Instant::now();
+    now.checked_add(after).unwrap_or_else(|| now + YEAR)
+}
+
+/// The archives `discovery` lists, or an error when it is not done by `deadline`.
+async fn list(
+    discovery: &dyn Discovery,
+    deadline: Instant,
+) -> anyhow::Result<Vec<Arc<dyn SkillSource>>> {
+    tokio::time::timeout_at(deadline, discovery.list(MAX_ARCHIVES))
+        .await
+        .context("timed out")?
+}
+
 /// Fetch and load every source at once, each archive as soon as its own fetch
 /// is done. `live` holds the skill sets being served, whose versions are sent
-/// so an unchanged archive costs one `304`.
+/// so an unchanged archive costs one `304`. An archive that is not done by
+/// `deadline` is reported as unfetched.
 async fn fetch_all(
-    sources: &[Arc<dyn SkillSource>],
+    sources: &[Slotted],
     archives: &ArchiveConfig,
     live: &[Arc<Skillset>],
+    deadline: Instant,
 ) -> Vec<Archive> {
     let total = live.iter().fold(0u64, |sum, s| sum.saturating_add(s.bytes));
     // Detached tasks, not a JoinSet: when a round times out, a fetch may be
@@ -270,7 +440,8 @@ async fn fetch_all(
     // guard it holds, must outlive that unpack, so the directory is removed
     // after the last write, not before.
     let mut tasks = Vec::with_capacity(sources.len());
-    for (slot, source) in sources.iter().enumerate() {
+    for Slotted { slot, source } in sources {
+        let slot = *slot;
         let current = live.iter().find(|s| s.slot == slot);
         let etag = current.and_then(|s| s.etag.clone());
         // What the other live archives leave of the limit.
@@ -289,10 +460,15 @@ async fn fetch_all(
         }));
     }
     let mut out = Vec::with_capacity(sources.len());
-    for task in tasks {
-        match task.await {
-            Ok(archive) => out.push(archive),
-            Err(e) => tracing::error!(error = %e, "skill fetch task failed"),
+    for (Slotted { slot, source }, task) in sources.iter().zip(tasks) {
+        match tokio::time::timeout_at(deadline, task).await {
+            Ok(Ok(archive)) => out.push(archive),
+            Ok(Err(e)) => tracing::error!(error = %e, "skill fetch task failed"),
+            Err(_) => out.push(Archive {
+                slot: *slot,
+                id: source.id(),
+                loaded: Loaded::Unfetched("timed out".into()),
+            }),
         }
     }
     out
@@ -412,17 +588,21 @@ pub(crate) fn merge(live: &[Arc<Skillset>], updates: Vec<Skillset>, limits: &Lim
     }
 }
 
+fn log_set(set: &Skillset, message: &str) {
+    tracing::info!(
+        slot = set.slot,
+        archive = %set.id,
+        skillset = set.name.as_deref(),
+        version = set.version.as_deref(),
+        etag = set.etag.as_deref(),
+        skills = set.members.len(),
+        "{message}"
+    );
+}
+
 fn log_loaded(snapshot: &Snapshot) {
     for set in &snapshot.sets {
-        tracing::info!(
-            slot = set.slot,
-            archive = %set.id,
-            skillset = set.name.as_deref(),
-            version = set.version.as_deref(),
-            etag = set.etag.as_deref(),
-            skills = set.members.len(),
-            "skills loaded"
-        );
+        log_set(set, "skills loaded");
     }
 }
 
@@ -432,15 +612,7 @@ fn log_loaded_changes(before: &Snapshot, after: &Snapshot) {
         .iter()
         .filter(|s| !before.sets.iter().any(|b| Arc::ptr_eq(b, s)))
     {
-        tracing::info!(
-            slot = set.slot,
-            archive = %set.id,
-            skillset = set.name.as_deref(),
-            version = set.version.as_deref(),
-            etag = set.etag.as_deref(),
-            skills = set.members.len(),
-            "skills reloaded"
-        );
+        log_set(set, "skills reloaded");
     }
 }
 
@@ -652,6 +824,7 @@ mod tests {
                 interval: DUE,
                 wait: Duration::from_secs(2),
                 task_timeout: Duration::from_secs(5),
+                start_timeout: Duration::from_secs(5),
             },
         )
         .await;
@@ -698,6 +871,7 @@ mod tests {
                 interval: DUE,
                 wait: Duration::from_millis(200),
                 task_timeout: Duration::from_secs(5),
+                start_timeout: Duration::from_secs(5),
             },
         )
         .await
@@ -736,6 +910,7 @@ mod tests {
                 interval: DUE,
                 wait: Duration::from_millis(300),
                 task_timeout: Duration::from_millis(100),
+                start_timeout: Duration::from_secs(5),
             },
         )
         .await
@@ -756,6 +931,39 @@ mod tests {
             1,
             "partial directory left"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_archive_does_not_hold_back_the_others() {
+        let stalled = FakeSource::new("a", "v1", "one", &["x"]);
+        let healthy = FakeSource::new("b", "v1", "two", &["y"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let (catalog, refresher) = Refresher::start(
+            vec![stalled.clone(), healthy.clone()],
+            ArchiveConfig {
+                work_root: tmp.path().join("skills"),
+                max_bytes: u64::MAX,
+                multi: true,
+            },
+            RefreshConfig {
+                interval: DUE,
+                wait: Duration::from_secs(2),
+                task_timeout: Duration::from_millis(300),
+                start_timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .unwrap();
+        stalled.set_delay(Duration::from_secs(60));
+        healthy.publish("v2", &["y2"]);
+        tokio::time::sleep(DUE * 3).await;
+        refresher.maybe_refresh().await;
+        let snapshot = catalog.snapshot();
+        let names: Vec<&str> = snapshot
+            .members()
+            .map(|(_, s)| s.frontmatter.name.as_str())
+            .collect();
+        assert_eq!(names, ["x", "y2"]);
     }
 
     #[tokio::test]
@@ -786,6 +994,7 @@ mod tests {
                 interval: Duration::from_secs(3600),
                 wait: Duration::from_millis(200),
                 task_timeout: Duration::from_secs(5),
+                start_timeout: Duration::from_secs(5),
             },
         )
         .await
@@ -807,6 +1016,41 @@ mod tests {
         f.refresh().await;
         assert_eq!(f.served(), ["x", "y"]);
         assert!(f.pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cold_start_leaves_a_stalled_archive_pending_and_a_refresh_adds_it() {
+        let healthy = FakeSource::new("a", "v1", "one", &["x"]);
+        let stalled = FakeSource::new("b", "v1", "two", &["y"]);
+        stalled.set_delay(Duration::from_secs(60));
+        let tmp = tempfile::tempdir().unwrap();
+        let (catalog, refresher) = Refresher::start(
+            vec![healthy, stalled.clone()],
+            ArchiveConfig {
+                work_root: tmp.path().join("skills"),
+                max_bytes: u64::MAX,
+                multi: true,
+            },
+            RefreshConfig {
+                interval: DUE,
+                wait: Duration::from_secs(2),
+                task_timeout: Duration::from_secs(5),
+                start_timeout: Duration::from_millis(300),
+            },
+        )
+        .await
+        .unwrap();
+        let f = Fixture {
+            tmp,
+            catalog,
+            refresher,
+        };
+        assert_eq!(f.served(), ["x"]);
+        assert_eq!(f.pending(), [1]);
+
+        stalled.set_delay(Duration::ZERO);
+        f.refresh().await;
+        assert_eq!(f.served(), ["x", "y"]);
     }
 
     #[tokio::test]
@@ -1000,5 +1244,226 @@ mod tests {
             Some(0),
             "duplicate name was applied"
         );
+    }
+
+    /// Lists whatever sources the test puts in it.
+    struct FakeDiscovery {
+        sources: Mutex<Vec<Arc<FakeSource>>>,
+        fail: AtomicBool,
+        hang: AtomicBool,
+    }
+
+    impl FakeDiscovery {
+        fn new(sources: &[Arc<FakeSource>]) -> Arc<Self> {
+            Arc::new(Self {
+                sources: Mutex::new(sources.to_vec()),
+                fail: AtomicBool::new(false),
+                hang: AtomicBool::new(false),
+            })
+        }
+
+        fn set(&self, sources: &[Arc<FakeSource>]) {
+            *self.sources.lock().unwrap() = sources.to_vec();
+        }
+    }
+
+    impl Discovery for FakeDiscovery {
+        fn id(&self) -> String {
+            "s3://b/skillsets/".into()
+        }
+
+        fn list(&self, _limit: usize) -> BoxFuture<'_, anyhow::Result<Vec<Arc<dyn SkillSource>>>> {
+            Box::pin(async move {
+                if self.hang.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                anyhow::ensure!(!self.fail.load(Ordering::SeqCst), "access denied");
+                Ok(self.sources.lock().unwrap().iter().map(dynamic).collect())
+            })
+        }
+    }
+
+    async fn try_discover(
+        discovery: &Arc<FakeDiscovery>,
+    ) -> (
+        tempfile::TempDir,
+        anyhow::Result<(Arc<Catalog>, Arc<Refresher>)>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let started = Refresher::discover(
+            discovery.clone(),
+            ArchiveConfig {
+                work_root: tmp.path().join("skills"),
+                max_bytes: u64::MAX,
+                multi: true,
+            },
+            RefreshConfig {
+                interval: DUE,
+                wait: Duration::from_secs(2),
+                task_timeout: Duration::from_secs(1),
+                start_timeout: Duration::from_secs(1),
+            },
+        )
+        .await;
+        (tmp, started)
+    }
+
+    async fn discover(discovery: &Arc<FakeDiscovery>) -> Fixture {
+        let (tmp, started) = try_discover(discovery).await;
+        let (catalog, refresher) = started.unwrap();
+        Fixture {
+            tmp,
+            catalog,
+            refresher,
+        }
+    }
+
+    fn slots(f: &Fixture) -> Vec<(usize, String)> {
+        f.catalog
+            .snapshot()
+            .sets
+            .iter()
+            .map(|s| (s.slot, s.id.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_stalled_listing_fails_the_cold_start() {
+        let discovery = FakeDiscovery::new(&[FakeSource::new("a", "v1", "one", &["x"])]);
+        discovery.hang.store(true, Ordering::SeqCst);
+        let (_tmp, started) = try_discover(&discovery).await;
+        let err = format!("{:#}", started.err().unwrap());
+        assert!(
+            err.contains("listing s3://b/skillsets/: timed out"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_listing_keeps_the_archives_and_does_not_block_later_refreshes() {
+        let a = FakeSource::new("a", "v1", "one", &["x"]);
+        let discovery = FakeDiscovery::new(std::slice::from_ref(&a));
+        let f = discover(&discovery).await;
+        discovery.hang.store(true, Ordering::SeqCst);
+        f.refresh().await;
+        assert_eq!(f.served(), ["x"]);
+
+        discovery.hang.store(false, Ordering::SeqCst);
+        a.publish("v2", &["x2"]);
+        f.refresh().await;
+        assert_eq!(f.served(), ["x2"]);
+    }
+
+    #[tokio::test]
+    async fn a_listed_archive_is_added_and_an_unlisted_one_removed() {
+        let a = FakeSource::new("a", "v1", "one", &["x"]);
+        let b = FakeSource::new("b", "v1", "two", &["y"]);
+        let d = FakeDiscovery::new(&[a.clone(), b.clone()]);
+        let f = discover(&d).await;
+        assert_eq!(f.served(), ["x", "y"]);
+
+        let c = FakeSource::new("c", "v1", "three", &["z"]);
+        d.set(&[a.clone(), b.clone(), c.clone()]);
+        f.refresh().await;
+        assert_eq!(f.served(), ["x", "y", "z"]);
+        assert_eq!(slots(&f)[2], (2, "c".into()));
+
+        d.set(&[a.clone(), c.clone()]);
+        f.refresh().await;
+        assert_eq!(f.served(), ["x", "z"]);
+        assert_eq!(f.dirs(), 2, "the removed archive's directory is gone");
+        assert_eq!(b.fetches(), 2, "not fetched once it was gone");
+
+        // A key that comes back is a new archive with a new slot.
+        d.set(&[a, b, c]);
+        f.refresh().await;
+        assert_eq!(
+            slots(&f),
+            [(0, "a".into()), (2, "c".into()), (3, "b".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removed_archive_frees_its_skills_for_a_new_one_in_the_same_round() {
+        let a = FakeSource::new("a", "v1", "one", &["x"]);
+        let old = FakeSource::new("old", "v1", "two", &["moved"]);
+        let d = FakeDiscovery::new(&[a.clone(), old]);
+        let f = discover(&d).await;
+        let new = FakeSource::new("new", "v1", "three", &["moved"]);
+        d.set(&[a, new]);
+        f.refresh().await;
+        assert_eq!(f.served(), ["moved", "x"]);
+        assert!(f.pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_removed_archive_that_was_pending_is_no_longer_pending() {
+        let a = FakeSource::new("a", "v1", "one", &["x"]);
+        let broken = FakeSource::new("broken", "v1", "two", &["y"]);
+        broken.set_failing(true);
+        let d = FakeDiscovery::new(&[a.clone(), broken]);
+        let f = discover(&d).await;
+        assert_eq!(f.pending(), [1]);
+        d.set(&[a]);
+        f.refresh().await;
+        assert!(f.pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_empty_listing_keeps_the_current_archives() {
+        let a = FakeSource::new("a", "v1", "one", &["x"]);
+        let d = FakeDiscovery::new(std::slice::from_ref(&a));
+        let f = discover(&d).await;
+
+        d.fail.store(true, Ordering::SeqCst);
+        a.publish("v2", &["x2"]);
+        f.refresh().await;
+        assert_eq!(f.served(), ["x2"], "the known archives are still refreshed");
+
+        d.fail.store(false, Ordering::SeqCst);
+        d.set(&[]);
+        f.refresh().await;
+        assert_eq!(f.served(), ["x2"]);
+    }
+
+    #[tokio::test]
+    async fn too_many_listed_archives_keep_the_current_ones() {
+        let a = FakeSource::new("a", "v1", "one", &["x"]);
+        let d = FakeDiscovery::new(std::slice::from_ref(&a));
+        let f = discover(&d).await;
+        let many: Vec<Arc<FakeSource>> = (0..=MAX_ARCHIVES)
+            .map(|i| FakeSource::new(&format!("k{i}"), "v1", "s", &["q"]))
+            .collect();
+        d.set(&many);
+        f.refresh().await;
+        assert_eq!(slots(&f), [(0, "a".into())]);
+    }
+
+    #[tokio::test]
+    async fn cold_start_fails_on_a_failed_empty_or_too_long_listing() {
+        let d = FakeDiscovery::new(&[]);
+        d.fail.store(true, Ordering::SeqCst);
+        let (_tmp, started) = try_discover(&d).await;
+        let err = format!("{:#}", started.err().unwrap());
+        assert!(
+            err.contains("listing s3://b/skillsets/: access denied"),
+            "{err}"
+        );
+
+        d.fail.store(false, Ordering::SeqCst);
+        let (_tmp, started) = try_discover(&d).await;
+        let err = format!("{:#}", started.err().unwrap());
+        assert!(
+            err.contains("no skill archive found under s3://b/skillsets/"),
+            "{err}"
+        );
+
+        let many: Vec<Arc<FakeSource>> = (0..=MAX_ARCHIVES)
+            .map(|i| FakeSource::new(&format!("k{i}"), "v1", "s", &["q"]))
+            .collect();
+        d.set(&many);
+        let (_tmp, started) = try_discover(&d).await;
+        let err = format!("{:#}", started.err().unwrap());
+        assert!(err.contains("more than 16 skill archives"), "{err}");
     }
 }
