@@ -54,6 +54,7 @@ Client ──HTTPS──▶ Function URL (auth NONE, BUFFERED)
 | `scripts/deploy.sh` | `build.sh` + `terraform apply` (never uploads skills), then prints `/version` |
 | `terraform/` | Lambda, IAM role, Function URL with its permissions, log group, token, optional skills bucket |
 | `terraform/bootstrap/` | One-time setup for CI: GitHub OIDC provider and deploy role, optional GitLab OIDC provider and skills publish role |
+| `site/` | GitHub Pages website (static, no build step), published by `.github/workflows/pages.yml` |
 
 ## Configuration (env vars)
 
@@ -112,7 +113,7 @@ call skills/list
 call resources/read '"uri":"skill://hello/SKILL.md",' skill://hello/SKILL.md
 
 curl -i localhost:8080/healthz                       # 200, no token needed
-TOKEN=wrong call skills/list -o /dev/null -w '%{http_code}\n'   # 401
+curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:8080/mcp -H 'Authorization: Bearer wrong'   # 401
 ```
 
 Requests at protocol `2026-07-28` need the `MCP-Protocol-Version`, `Mcp-Method` and
