@@ -23,6 +23,7 @@ Never write personal data, secrets, data snapshots or copies of existing docs.
 | [entra-id/](entra-id/README.md) | Entra ID behaviour as the authorization server for `/mcp` |
 | [aws-lambda/](aws-lambda/README.md) | How the Lambda Function URL and runtime behave, and who can read the secrets of the function |
 | [github-copilot/](github-copilot/README.md) | VS Code GitHub Copilot behaviour as an MCP client (OAuth, config) |
+| [azure/](azure/README.md) | Azure Functions Flex Consumption and APIM Consumption behaviour, lockdown, headers, and startup latency |
 
 ## Start here
 
