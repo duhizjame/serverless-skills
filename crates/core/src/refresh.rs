@@ -60,6 +60,8 @@ pub struct ArchiveConfig {
     /// Most bytes of files all archives may unpack to together. The catalog
     /// holds them in memory, twice during a refresh.
     pub max_bytes: u64,
+    /// Largest single skill bundle offered via `/bundle/{name}`.
+    pub max_bundle_bytes: u64,
     /// Several archives are configured: each needs a unique skillset name.
     pub multi: bool,
 }
@@ -69,6 +71,7 @@ impl ArchiveConfig {
         Limits {
             multi: self.multi,
             max_bytes: self.max_bytes,
+            max_bundle_bytes: self.max_bundle_bytes,
         }
     }
 }
@@ -449,13 +452,14 @@ async fn fetch_all(
             .max_bytes
             .saturating_sub(total.saturating_sub(current.map_or(0, |s| s.bytes)));
         let dest = generation_dir(&archives.work_root, slot);
+        let max_bundle_bytes = archives.max_bundle_bytes;
         // Before the fetch, so a fetch that is cut off still leaves nothing behind.
         let guard = DirGuard(dest.clone());
         let source = source.clone();
         tasks.push(tokio::spawn(async move {
             let outcome = source.fetch(etag, dest, budget).await;
             let id = source.id();
-            let loaded = load(slot, id.clone(), guard, outcome).await;
+            let loaded = load(slot, id.clone(), guard, outcome, max_bundle_bytes).await;
             Archive { slot, id, loaded }
         }));
     }
@@ -496,6 +500,7 @@ async fn load(
     id: String,
     guard: DirGuard,
     outcome: anyhow::Result<Fetched>,
+    max_bundle_bytes: u64,
 ) -> Loaded {
     match outcome {
         Err(e) => Loaded::Unfetched(format!("{e:#}")),
@@ -509,7 +514,11 @@ async fn load(
                 bytes,
                 guard: Some(guard),
             };
-            match tokio::task::spawn_blocking(move || Skillset::load(origin, &dir)).await {
+            match tokio::task::spawn_blocking(move || {
+                Skillset::load(origin, &dir, max_bundle_bytes)
+            })
+            .await
+            {
                 Ok(Ok(set)) => Loaded::Set(Box::new(set)),
                 Ok(Err(e)) => Loaded::Invalid(e),
                 Err(e) => Loaded::Invalid(anyhow::Error::new(e).context("load task")),
@@ -818,6 +827,7 @@ mod tests {
             ArchiveConfig {
                 work_root: tmp.path().join("skills"),
                 max_bytes,
+                max_bundle_bytes: u64::MAX,
                 multi,
             },
             RefreshConfig {
@@ -865,6 +875,7 @@ mod tests {
             ArchiveConfig {
                 work_root: tmp.path().join("skills"),
                 max_bytes: u64::MAX,
+                max_bundle_bytes: u64::MAX,
                 multi: false,
             },
             RefreshConfig {
@@ -904,6 +915,7 @@ mod tests {
             ArchiveConfig {
                 work_root: work.clone(),
                 max_bytes: u64::MAX,
+                max_bundle_bytes: u64::MAX,
                 multi: false,
             },
             RefreshConfig {
@@ -943,6 +955,7 @@ mod tests {
             ArchiveConfig {
                 work_root: tmp.path().join("skills"),
                 max_bytes: u64::MAX,
+                max_bundle_bytes: u64::MAX,
                 multi: true,
             },
             RefreshConfig {
@@ -988,6 +1001,7 @@ mod tests {
             ArchiveConfig {
                 work_root: tmp.path().join("skills"),
                 max_bytes: u64::MAX,
+                max_bundle_bytes: u64::MAX,
                 multi: false,
             },
             RefreshConfig {
@@ -1029,6 +1043,7 @@ mod tests {
             ArchiveConfig {
                 work_root: tmp.path().join("skills"),
                 max_bytes: u64::MAX,
+                max_bundle_bytes: u64::MAX,
                 multi: true,
             },
             RefreshConfig {
@@ -1295,6 +1310,7 @@ mod tests {
             ArchiveConfig {
                 work_root: tmp.path().join("skills"),
                 max_bytes: u64::MAX,
+                max_bundle_bytes: u64::MAX,
                 multi: true,
             },
             RefreshConfig {

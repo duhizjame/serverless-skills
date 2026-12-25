@@ -39,6 +39,8 @@ ignore = true
 # Duplicate versions come from transitive deps (mostly the AWS SDK): report, do not fail.
 multiple-versions = "warn"
 wildcards = "deny"
+# Workspace path dependencies (e.g. skills-server-core) have no crates.io version.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

@@ -1,5 +1,10 @@
 //! `GET /bundle/{name}`, the block appended to `SKILL.md` and the `bundle://<name>`
 //! resource it points to, whose signed link downloads the skill without a bearer token.
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "integration test helpers"
+)]
 
 mod common;
 use common::copy_dir;
@@ -19,20 +24,34 @@ use flate2::read::GzDecoder;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use skills_server::{
-    AllowedHosts, AppConfig, ArchiveConfig, BoxFuture, BundleConfig, Catalog, Fetched,
-    RefreshConfig, Refresher, SigningKey, SkillSource, build_router, load_catalog, load_catalogs,
+use skills_server_core::{
+    AllowedHosts, AppConfig, ArchiveConfig, BoxFuture, BundleConfig, Caller, CallerExtractor,
+    Catalog, Fetched, RefreshConfig, Refresher, SigningKey, SkillSource, build_router,
+    load_catalog, load_catalogs,
 };
+
+struct NoCaller;
+
+impl CallerExtractor for NoCaller {
+    fn extract(&self, _headers: &axum::http::HeaderMap) -> Caller {
+        Caller::default()
+    }
+}
 
 const PROTOCOL: &str = "2026-07-28";
 const KEY: &str = "0123456789abcdef0123456789abcdef";
+const MAX_BUNDLE_BYTES: u64 = 4_500_000;
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/skills")
 }
 
 async fn spawn(refresher: Option<Arc<Refresher>>) -> String {
-    spawn_with(load_catalog(&fixtures()).unwrap(), refresher).await
+    spawn_with(
+        load_catalog(&fixtures(), MAX_BUNDLE_BYTES).unwrap(),
+        refresher,
+    )
+    .await
 }
 
 async fn spawn_with(skills: Arc<Catalog>, refresher: Option<Arc<Refresher>>) -> String {
@@ -53,6 +72,7 @@ async fn spawn_allowing(
                 key: SigningKey::new(KEY.into()).unwrap(),
                 ttl_secs: NonZeroU64::new(300).unwrap(),
             },
+            caller_extractor: Arc::new(NoCaller),
         },
         refresher,
     )
@@ -192,7 +212,12 @@ async fn shell_syntax_never_reaches_the_download_command() {
 #[tokio::test]
 async fn routes_that_build_no_url_accept_any_host() {
     let hosts = AllowedHosts::List(vec!["example.test".into()]);
-    let base = spawn_allowing(hosts, load_catalog(&fixtures()).unwrap(), None).await;
+    let base = spawn_allowing(
+        hosts,
+        load_catalog(&fixtures(), MAX_BUNDLE_BYTES).unwrap(),
+        None,
+    )
+    .await;
     let exp = unix_now() + 60;
     let sig = sign("scripted", exp);
     for path in [
@@ -353,6 +378,7 @@ async fn bundle_route_needs_no_token_and_does_not_refresh() {
         ArchiveConfig {
             work_root: work.path().join("skills"),
             max_bytes: u64::MAX,
+            max_bundle_bytes: MAX_BUNDLE_BYTES,
             multi: false,
         },
         RefreshConfig {
@@ -434,7 +460,7 @@ async fn a_bundle_is_built_from_the_directory_of_the_skillset_that_serves_it() {
         )
         .unwrap();
     }
-    let catalog = load_catalogs(&[one.path().into(), two.path().into()]).unwrap();
+    let catalog = load_catalogs(&[one.path().into(), two.path().into()], MAX_BUNDLE_BYTES).unwrap();
     let base = spawn_with(catalog, None).await;
 
     let command = read(&base, "bundle://scripted").await;
@@ -471,7 +497,7 @@ async fn a_nested_skill_hidden_by_the_manifest_is_left_out_of_the_bundle() {
         "manifestVersion: 1\nname: one\nversion: 1\nskills: ['!inner']\n",
     )
     .unwrap();
-    let base = spawn_with(load_catalog(dir.path()).unwrap(), None).await;
+    let base = spawn_with(load_catalog(dir.path(), MAX_BUNDLE_BYTES).unwrap(), None).await;
 
     let exp = unix_now() + 60;
     let sig = sign("scripted", exp);
@@ -496,7 +522,7 @@ async fn a_skill_lists_only_the_files_a_client_can_read() {
         "---\nname: inner\ndescription: nested\n---\n",
     )
     .unwrap();
-    let base = spawn_with(load_catalog(dir.path()).unwrap(), None).await;
+    let base = spawn_with(load_catalog(dir.path(), MAX_BUNDLE_BYTES).unwrap(), None).await;
 
     let uri = "skill://scripted/SKILL.md";
     let lists_inner = |body: Value| body.to_string().contains("skill://scripted/inner/SKILL.md");
@@ -525,7 +551,7 @@ async fn a_bundle_over_the_lambda_response_limit_is_advised_against() {
         .flat_map(|i| Sha256::digest(i.to_le_bytes()).to_vec())
         .collect();
     let dir = scripted_with(&blob);
-    let base = spawn_with(load_catalog(dir.path()).unwrap(), None).await;
+    let base = spawn_with(load_catalog(dir.path(), MAX_BUNDLE_BYTES).unwrap(), None).await;
 
     let uri = "skill://scripted/SKILL.md";
     let text = read(&base, uri).await;
@@ -545,7 +571,7 @@ async fn a_bundle_over_the_lambda_response_limit_is_advised_against() {
 #[tokio::test]
 async fn large_files_that_compress_below_the_limit_keep_the_link() {
     let dir = scripted_with(&vec![b'x'; 5_000_000]);
-    let base = spawn_with(load_catalog(dir.path()).unwrap(), None).await;
+    let base = spawn_with(load_catalog(dir.path(), MAX_BUNDLE_BYTES).unwrap(), None).await;
 
     let text = read(&base, "skill://scripted/SKILL.md").await;
     assert!(text.contains("bundle://scripted"), "{text}");

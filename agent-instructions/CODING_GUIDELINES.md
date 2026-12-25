@@ -71,9 +71,9 @@ Each new feature or bugfix has tests.
 
 Test levels and where they live:
 
-- Unit: a `#[cfg(test)] mod tests` block at the bottom of the module under test (`src/<module>.rs`).
+- Unit: a `#[cfg(test)] mod tests` block at the bottom of the module under test (`crates/<crate>/src/<module>.rs`).
   Pure logic, or a temporary directory from `tempfile`. No network, no AWS, no running server.
-- Integration: one file per area in `tests/` (for example `tests/http.rs`).
+- Integration: one file per area in `crates/<crate>/tests/` (for example `crates/core/tests/http.rs`).
   Uses only the public API of the `skills_server` crate.
   Starts the real router on a random loopback port and calls it with `reqwest`.
 - System: none in the repository. The deployed Lambda is checked by hand ([Test the deployment](../docs/documents/operations/deploy.md#test-the-deployment)).

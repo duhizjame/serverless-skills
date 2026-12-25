@@ -2,6 +2,8 @@
 //! credentials (the API Gateway authenticates before the app), the OAuth routes
 //! against a fake Entra, skills/list and the `?skills=` filter.
 
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+
 mod common;
 use common::copy_dir;
 
@@ -23,19 +25,29 @@ use axum::{
     routing::post,
 };
 use serde_json::{Value, json};
-use skills_server::{
-    AllowedHosts, AppConfig, ArchiveConfig, BoxFuture, BundleConfig, Catalog, EntraConfig, Fetched,
-    RefreshConfig, Refresher, SigningKey, SkillSource, build_router, load_catalog, load_catalogs,
+use skills_server_core::{
+    AllowedHosts, AppConfig, ArchiveConfig, BoxFuture, BundleConfig, Caller, CallerExtractor,
+    Catalog, EntraConfig, Fetched, RefreshConfig, Refresher, SigningKey, SkillSource, build_router,
+    load_catalog, load_catalogs,
 };
 
+struct NoCaller;
+
+impl CallerExtractor for NoCaller {
+    fn extract(&self, _headers: &axum::http::HeaderMap) -> Caller {
+        Caller::default()
+    }
+}
+
 const PROTOCOL: &str = "2026-07-28";
+const MAX_BUNDLE_BYTES: u64 = u64::MAX;
 
 async fn spawn_server() -> String {
     spawn_server_at(&skills_dir()).await
 }
 
 async fn spawn_server_at(dir: &Path) -> String {
-    spawn_with(load_catalog(dir).unwrap(), None, None).await
+    spawn_with(load_catalog(dir, MAX_BUNDLE_BYTES).unwrap(), None, None).await
 }
 
 async fn spawn_with(
@@ -52,6 +64,7 @@ async fn spawn_with(
                 key: SigningKey::new("k".repeat(32)).unwrap(),
                 ttl_secs: NonZeroU64::new(300).unwrap(),
             },
+            caller_extractor: Arc::new(NoCaller),
         },
         refresher,
     )
@@ -106,7 +119,7 @@ async fn version_is_public() {
     let base = spawn_server().await;
     let resp = reqwest::get(format!("{base}/version")).await.unwrap();
     assert_eq!(resp.status(), 200);
-    assert_eq!(resp.text().await.unwrap(), skills_server::GIT_SHA);
+    assert_eq!(resp.text().await.unwrap(), skills_server_core::GIT_SHA);
 }
 
 #[tokio::test]
@@ -357,7 +370,7 @@ async fn several_skillsets_are_served_together_and_selected_by_name() {
     let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     write_set(one.path(), "one", &["git", "aws"]);
     write_set(two.path(), "two", &["hello"]);
-    let catalog = load_catalogs(&[one.path().into(), two.path().into()]).unwrap();
+    let catalog = load_catalogs(&[one.path().into(), two.path().into()], MAX_BUNDLE_BYTES).unwrap();
     let base = spawn_with(catalog, None, None).await;
 
     let list = |query: &'static str| {
@@ -418,7 +431,7 @@ fn overlapping_skillsets_fail_the_load() {
     let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     write_set(one.path(), "one", &["git"]);
     write_set(two.path(), "two", &["git"]);
-    let err = load_catalogs(&[one.path().into(), two.path().into()])
+    let err = load_catalogs(&[one.path().into(), two.path().into()], MAX_BUNDLE_BYTES)
         .err()
         .unwrap();
     assert!(
@@ -476,6 +489,7 @@ async fn version_lists_loaded_and_pending_archives_as_json() {
         ArchiveConfig {
             work_root: work.path().join("skills"),
             max_bytes: u64::MAX,
+            max_bundle_bytes: MAX_BUNDLE_BYTES,
             multi: true,
         },
         RefreshConfig {
@@ -490,7 +504,7 @@ async fn version_lists_loaded_and_pending_archives_as_json() {
     let base = spawn_with(skills, None, Some(refresher)).await;
 
     let plain = reqwest::get(format!("{base}/version")).await.unwrap();
-    assert_eq!(plain.text().await.unwrap(), skills_server::GIT_SHA);
+    assert_eq!(plain.text().await.unwrap(), skills_server_core::GIT_SHA);
 
     let json: Value = reqwest::Client::new()
         .get(format!("{base}/version"))
@@ -501,7 +515,7 @@ async fn version_lists_loaded_and_pending_archives_as_json() {
         .json()
         .await
         .unwrap();
-    assert_eq!(json["gitSha"], skills_server::GIT_SHA);
+    assert_eq!(json["gitSha"], skills_server_core::GIT_SHA);
     assert_eq!(
         json["archives"],
         json!([
@@ -564,7 +578,7 @@ fn entra_config(entra_base: &str) -> EntraConfig {
 }
 
 fn skills_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("skills")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills")
 }
 
 /// Fake Entra plus a server with the OAuth routes pointing at it.
@@ -575,7 +589,12 @@ async fn spawn_with_entra() -> (FakeEntra, String) {
 }
 
 async fn spawn_entra(entra: EntraConfig) -> String {
-    spawn_with(load_catalog(&skills_dir()).unwrap(), Some(entra), None).await
+    spawn_with(
+        load_catalog(&skills_dir(), MAX_BUNDLE_BYTES).unwrap(),
+        Some(entra),
+        None,
+    )
+    .await
 }
 
 async fn list_status(base: &str) -> u16 {
@@ -721,6 +740,7 @@ async fn mcp_requests_refresh_skills_and_oauth_routes_do_not() {
         ArchiveConfig {
             work_root: work.path().join("skills"),
             max_bytes: u64::MAX,
+            max_bundle_bytes: MAX_BUNDLE_BYTES,
             multi: false,
         },
         RefreshConfig {

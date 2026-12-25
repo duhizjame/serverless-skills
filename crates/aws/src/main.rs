@@ -1,12 +1,14 @@
 //! Lambda entry point: reads the environment, builds the router and serves it.
 
-use std::{num::NonZeroU64, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use skills_server::{
-    AllowedHosts, AppConfig, ArchiveConfig, BundleConfig, EntraConfig, MAX_ARCHIVES, RefreshConfig,
-    Refresher, S3Prefix, S3Source, SigningKey, SkillSource, build_router, load_catalog,
-    load_catalogs,
+use skills_server::{LambdaCallerExtractor, MAX_BUNDLE_BYTES, S3Prefix, S3Source};
+use skills_server_core::{
+    AllowedHosts, AppConfig, ArchiveConfig, GIT_SHA, RefreshConfig, Refresher, SkillSource,
+    build_router,
+    env::{bundle_from_env, entra_from_env, env_u64, parse_list, shutdown_signal},
+    load_catalog, load_catalogs,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -43,6 +45,7 @@ async fn main() -> anyhow::Result<()> {
                 Ok(ArchiveConfig {
                     work_root: PathBuf::from(S3_SKILLS_DIR),
                     max_bytes: max_skills_bytes(env_nonempty)?,
+                    max_bundle_bytes: MAX_BUNDLE_BYTES,
                     multi,
                 })
             };
@@ -84,9 +87,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Archives::Dirs { dirs, multi } => {
             let skills = if multi {
-                load_catalogs(&dirs)
+                load_catalogs(&dirs, MAX_BUNDLE_BYTES)
             } else {
-                load_catalog(&dirs[0])
+                load_catalog(&dirs[0], MAX_BUNDLE_BYTES)
             }
             .context("loading skills from the skills directories")?;
             tracing::info!(
@@ -97,7 +100,7 @@ async fn main() -> anyhow::Result<()> {
             (skills, None)
         }
     };
-    tracing::info!(?allowed_hosts, git_sha = skills_server::GIT_SHA, "starting");
+    tracing::info!(?allowed_hosts, git_sha = GIT_SHA, "starting");
 
     let app = build_router(
         skills,
@@ -105,6 +108,7 @@ async fn main() -> anyhow::Result<()> {
             entra,
             allowed_hosts,
             bundle,
+            caller_extractor: Arc::new(LambdaCallerExtractor),
         },
         refresher,
     )?;
@@ -120,7 +124,6 @@ async fn main() -> anyhow::Result<()> {
 
 /// Where the S3 source unpacks the skills on Lambda.
 const S3_SKILLS_DIR: &str = "/tmp/skills";
-const DEFAULT_BUNDLE_URL_TTL_SECS: u64 = 300;
 
 /// Most bytes all the skills tarballs together may unpack to, from `SKILLS_MAX_MB`. Unset, it
 /// is 30% of `AWS_LAMBDA_FUNCTION_MEMORY_SIZE`: a reload holds two catalogs of
@@ -135,16 +138,6 @@ fn max_skills_bytes(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<u64>
     };
     anyhow::ensure!(mib > 0, "SKILLS_MAX_MB must be above 0");
     Ok(mib.saturating_mul(1024 * 1024))
-}
-
-/// Build [`BundleConfig`] from `BUNDLE_SIGNING_KEY` (required) and
-/// `BUNDLE_URL_TTL_SECS`, read via `var`.
-fn bundle_from_env(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<BundleConfig> {
-    let key = var("BUNDLE_SIGNING_KEY").context("BUNDLE_SIGNING_KEY must be set")?;
-    let key = SigningKey::new(key).context("BUNDLE_SIGNING_KEY is invalid")?;
-    let ttl_secs = env_u64(var, "BUNDLE_URL_TTL_SECS", DEFAULT_BUNDLE_URL_TTL_SECS)?;
-    let ttl_secs = NonZeroU64::new(ttl_secs).context("BUNDLE_URL_TTL_SECS must be above 0")?;
-    Ok(BundleConfig { key, ttl_secs })
 }
 
 /// Where the skills come from.
@@ -200,28 +193,6 @@ fn archives_from_env(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Arc
     }
 }
 
-/// A comma-separated list with no empty entry, no duplicate and at most
-/// [`MAX_ARCHIVES`] entries.
-fn parse_list(name: &str, value: &str) -> anyhow::Result<Vec<String>> {
-    let entries: Vec<String> = value.split(',').map(|e| e.trim().to_owned()).collect();
-    anyhow::ensure!(
-        entries.iter().all(|e| !e.is_empty()),
-        "{name} has an empty entry: {value:?}"
-    );
-    anyhow::ensure!(
-        entries.len() <= MAX_ARCHIVES,
-        "{name} lists {} archives, the most is {MAX_ARCHIVES}",
-        entries.len()
-    );
-    for (i, entry) in entries.iter().enumerate() {
-        anyhow::ensure!(
-            !entries[..i].contains(entry),
-            "{name} lists {entry:?} twice"
-        );
-    }
-    Ok(entries)
-}
-
 /// Where the server listens, given that it does no authentication itself.
 #[derive(Debug, PartialEq, Eq)]
 enum Listen {
@@ -267,57 +238,8 @@ impl Listen {
     }
 }
 
-const LOGIN_URL: &str = "https://login.microsoftonline.com";
-const ENTRA_VARS: [&str; 2] = ["ENTRA_TENANT_ID", "ENTRA_SCOPE"];
-
-/// `None` when no `ENTRA_*` var is set; an error when only some are.
-fn entra_from_env(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<EntraConfig>> {
-    let values = ENTRA_VARS.map(var);
-    if values.iter().all(Option::is_none) {
-        return Ok(None);
-    }
-    let [Some(tenant), Some(scope)] = values.clone() else {
-        let missing: Vec<&str> = ENTRA_VARS
-            .iter()
-            .zip(&values)
-            .filter_map(|(name, value)| value.is_none().then_some(*name))
-            .collect();
-        anyhow::bail!("incomplete Entra config, missing: {}", missing.join(", "));
-    };
-    let tenant = tenant.trim();
-    Ok(Some(EntraConfig {
-        authorize_url: format!("{LOGIN_URL}/{tenant}/oauth2/v2.0/authorize"),
-        token_url: format!("{LOGIN_URL}/{tenant}/oauth2/v2.0/token"),
-        scope: scope.trim().into(),
-    }))
-}
-
 fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
-}
-
-fn env_u64(var: impl Fn(&str) -> Option<String>, name: &str, default: u64) -> anyhow::Result<u64> {
-    var(name).map_or(Ok(default), |v| {
-        v.trim()
-            .parse()
-            .with_context(|| format!("{name} must be an integer, got {v:?}"))
-    })
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = tokio::signal::ctrl_c();
-    #[cfg(unix)]
-    {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("install SIGTERM handler");
-        tokio::select! {
-            _ = ctrl_c => {},
-            _ = term.recv() => {},
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = ctrl_c.await;
-    tracing::info!("shutting down");
 }
 
 #[cfg(test)]
@@ -332,42 +254,6 @@ mod tests {
             .map(|(k, v)| ((*k).into(), (*v).into()))
             .collect();
         move |name| vars.get(name).cloned()
-    }
-
-    #[test]
-    fn no_entra_vars_mount_no_oauth_routes() {
-        assert!(entra_from_env(env(&[])).unwrap().is_none());
-    }
-
-    #[test]
-    fn partial_entra_config_names_the_missing_var() {
-        let err = entra_from_env(env(&[("ENTRA_TENANT_ID", "tid")]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("ENTRA_SCOPE"), "{err}");
-        assert!(!err.contains("ENTRA_TENANT_ID"), "{err}");
-        let err = entra_from_env(env(&[("ENTRA_SCOPE", "s")]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("ENTRA_TENANT_ID"), "{err}");
-    }
-
-    #[test]
-    fn entra_urls_are_derived_from_the_tenant() {
-        let vars = [
-            ("ENTRA_TENANT_ID", "tid"),
-            ("ENTRA_SCOPE", "api://cid/skills.read"),
-        ];
-        let entra = entra_from_env(env(&vars)).unwrap().unwrap();
-        assert_eq!(
-            entra.authorize_url,
-            "https://login.microsoftonline.com/tid/oauth2/v2.0/authorize"
-        );
-        assert_eq!(
-            entra.token_url,
-            "https://login.microsoftonline.com/tid/oauth2/v2.0/token"
-        );
-        assert_eq!(entra.scope, "api://cid/skills.read");
     }
 
     #[test]
@@ -414,47 +300,6 @@ mod tests {
             ),
         ] {
             assert!(Listen::from_env(env(&vars), &hosts).is_err(), "{vars:?}");
-        }
-    }
-
-    const KEY: &str = "0123456789abcdef0123456789abcdef";
-
-    fn bundle(vars: &[(&str, &str)]) -> anyhow::Result<BundleConfig> {
-        bundle_from_env(env(vars))
-    }
-
-    #[test]
-    fn bundle_key_is_required() {
-        for vars in [&[][..], &[("BUNDLE_SIGNING_KEY", "")][..]] {
-            let err = bundle(vars).unwrap_err().to_string();
-            assert!(err.contains("BUNDLE_SIGNING_KEY"), "{err}");
-        }
-    }
-
-    #[test]
-    fn bundle_key_must_have_32_bytes() {
-        let err = format!(
-            "{:#}",
-            bundle(&[("BUNDLE_SIGNING_KEY", "short")]).unwrap_err()
-        );
-        assert!(err.contains("BUNDLE_SIGNING_KEY"), "{err}");
-    }
-
-    #[test]
-    fn bundle_ttl_defaults_to_300() {
-        let cfg = bundle(&[("BUNDLE_SIGNING_KEY", KEY)]).unwrap();
-        assert_eq!(cfg.ttl_secs.get(), 300);
-        let cfg = bundle(&[("BUNDLE_SIGNING_KEY", KEY), ("BUNDLE_URL_TTL_SECS", "60")]).unwrap();
-        assert_eq!(cfg.ttl_secs.get(), 60);
-    }
-
-    #[test]
-    fn bundle_ttl_must_be_a_positive_integer() {
-        for ttl in ["0", "abc", "-1", "1.5"] {
-            let err = bundle(&[("BUNDLE_SIGNING_KEY", KEY), ("BUNDLE_URL_TTL_SECS", ttl)])
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("BUNDLE_URL_TTL_SECS"), "{ttl}: {err}");
         }
     }
 
@@ -565,16 +410,5 @@ mod tests {
                 uri: "s3://b/skillsets/".into()
             }
         );
-    }
-
-    #[test]
-    fn archive_lists_refuse_empty_entries_duplicates_and_too_many() {
-        let err = |list: &str| format!("{:#}", parse_list("V", list).unwrap_err());
-        assert!(err("a,,b").contains("empty entry"));
-        assert!(err("a,").contains("empty entry"));
-        assert!(err("a, b ,a").contains("\"a\" twice"));
-        let many: Vec<String> = (0..17).map(|i| format!("s3://b/{i}")).collect();
-        assert!(err(&many.join(",")).contains("the most is 16"));
-        assert_eq!(parse_list("V", "a , b").unwrap(), ["a", "b"]);
     }
 }

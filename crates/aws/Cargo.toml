@@ -1,0 +1,31 @@
+[package]
+name = "skills-server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "skills_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "skills-server"
+path = "src/main.rs"
+
+[dependencies]
+skills-server-core = { path = "../core" }
+anyhow = "1"
+aws-config = { version = "1.13.4", features = ["behavior-version-latest"] }
+aws-sdk-s3 = { version = "1.162.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+axum = "0.8"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

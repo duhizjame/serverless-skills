@@ -80,7 +80,7 @@ pub(crate) struct Skillset {
 impl Skillset {
     /// Load the skills and the manifest under `dir`. Fails on an invalid
     /// manifest, a skill name twice among the members, or no member at all.
-    pub(crate) fn load(origin: Origin, dir: &Path) -> anyhow::Result<Self> {
+    pub(crate) fn load(origin: Origin, dir: &Path, max_bundle_bytes: u64) -> anyhow::Result<Self> {
         let manifest = Manifest::load(dir)?;
         let catalog = SkillCatalog::from_dir(dir)?;
         let mut roots = Vec::new();
@@ -121,7 +121,7 @@ impl Skillset {
             oversized: HashSet::new(),
             _guard: origin.guard,
         };
-        set.oversized = bundle::oversized(&set);
+        set.oversized = bundle::oversized(&set, max_bundle_bytes);
         Ok(set)
     }
 
@@ -267,7 +267,8 @@ impl Catalog {
                 bytes: 0,
                 guard: None,
             };
-            let set = Skillset::load(origin, dir).with_context(|| format!("loading {id}"))?;
+            let set = Skillset::load(origin, dir, limits.max_bundle_bytes)
+                .with_context(|| format!("loading {id}"))?;
             sets.push(Arc::new(set));
         }
         validate::validate(&sets, limits)?;
@@ -301,6 +302,7 @@ pub(crate) mod tests {
         Limits {
             multi,
             max_bytes: u64::MAX,
+            max_bundle_bytes: u64::MAX,
         }
     }
 

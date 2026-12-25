@@ -13,10 +13,10 @@ case "${1:-}" in
 esac
 
 if [[ $FIX == 1 ]]; then
-  cargo clippy --all-targets --fix --allow-dirty --allow-staged
+  cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged
   cargo fmt
 fi
 
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace

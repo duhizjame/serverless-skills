@@ -1,6 +1,8 @@
 //! `scripts/deploy.sh` with a stub build, a stub `terraform` that records what
 //! `apply` gets, and a stub `curl`.
 
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 const API_URL_OUTPUT: &str = "echo -n https://abc.execute-api.eu-west-1.amazonaws.com";
@@ -23,7 +25,7 @@ fn deploy(output: &str, allowed_hosts: Option<&str>) -> Apply {
     let root = tempfile::tempdir().unwrap();
     let file = |name: &str| root.path().join(name);
     let script = file("scripts/deploy.sh");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/deploy.sh");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/deploy.sh");
     write_script(&file("scripts/build.sh"), "");
     fs::copy(source, &script).unwrap();
     write_script(&file("bin/curl"), "echo stub");

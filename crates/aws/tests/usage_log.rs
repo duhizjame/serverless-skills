@@ -1,6 +1,7 @@
 //! Checks the "skill used" log line. Its own test binary: tracing caches
 //! callsite interest globally, so a scoped subscriber misses events when
 //! other tests hit the same callsite on other threads.
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
 use std::{
     io,
@@ -10,7 +11,8 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use skills_server::{
+use skills_server::{LambdaCallerExtractor, MAX_BUNDLE_BYTES};
+use skills_server_core::{
     AllowedHosts, AppConfig, BundleConfig, SigningKey, build_router, load_catalog,
 };
 use tracing_subscriber::fmt::MakeWriter;
@@ -55,7 +57,7 @@ impl Logs {
 
 /// A server with no authentication, as it runs behind the API Gateway.
 async fn spawn_server() -> String {
-    let skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+    let skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
     let config = AppConfig {
         entra: None,
         allowed_hosts: AllowedHosts::Loopback,
@@ -63,8 +65,14 @@ async fn spawn_server() -> String {
             key: SigningKey::new("k".repeat(32)).unwrap(),
             ttl_secs: NonZeroU64::new(300).unwrap(),
         },
+        caller_extractor: Arc::new(LambdaCallerExtractor),
     };
-    let app = build_router(load_catalog(&skills).unwrap(), config, None).unwrap();
+    let app = build_router(
+        load_catalog(&skills, MAX_BUNDLE_BYTES).unwrap(),
+        config,
+        None,
+    )
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

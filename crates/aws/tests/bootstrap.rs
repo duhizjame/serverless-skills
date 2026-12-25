@@ -1,6 +1,8 @@
 //! `lambda/bootstrap`, the Lambda entry script, against a fake Secrets Manager
 //! and a stub server that records its environment.
 
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -126,7 +128,8 @@ async fn run(key: KeyAnswer, unset: Option<&'static str>) -> Run {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let root = task_root();
-    let mut script = Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("lambda/bootstrap"));
+    let mut script =
+        Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lambda/bootstrap"));
     script
         .env("LAMBDA_TASK_ROOT", root.path())
         .env("AWS_REGION", "eu-west-1")
@@ -223,7 +226,7 @@ async fn missing_variable_stops_the_start_and_is_named() {
 /// have. This machine does, so running the script here cannot show it.
 #[test]
 fn script_does_not_need_dev_fd() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("lambda/bootstrap");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lambda/bootstrap");
     let script = fs::read_to_string(path).unwrap();
     let code = script.lines().filter(|l| !l.trim_start().starts_with('#'));
     for line in code {

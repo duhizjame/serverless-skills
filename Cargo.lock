@@ -2730,6 +2730,21 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "axum",
+ "reqwest",
+ "serde_json",
+ "skills-server-core",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "skills-server-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
  "flate2",
  "globset",
  "hmac",
@@ -2749,7 +2764,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "typify",
  "unicode-normalization",
  "webpki-root-certs",

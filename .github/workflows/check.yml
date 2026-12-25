@@ -29,8 +29,8 @@ jobs:
       - id: changes
         run: |
           # The files that scripts/check-full.sh reads. If git fails, the gates run.
-          if git diff --quiet HEAD^1 HEAD -- src tests skills schemas scripts terraform lambda \
-            build.rs shell.nix '*.toml' Cargo.lock .github/workflows/check.yml
+          if git diff --quiet HEAD^1 HEAD -- crates skills scripts terraform lambda \
+            shell.nix '*.toml' Cargo.lock .github/workflows/check.yml
           then echo "run=false" >> "$GITHUB_OUTPUT"
           else echo "run=true" >> "$GITHUB_OUTPUT"; fi
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32

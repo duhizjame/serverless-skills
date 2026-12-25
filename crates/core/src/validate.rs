@@ -24,6 +24,8 @@ pub(crate) struct Limits {
     pub(crate) multi: bool,
     /// Most bytes of files all the archives may unpack to together.
     pub(crate) max_bytes: u64,
+    /// Largest single skill bundle offered via `/bundle/{name}`.
+    pub(crate) max_bundle_bytes: u64,
 }
 
 /// Every reason a set of archives cannot be served together.

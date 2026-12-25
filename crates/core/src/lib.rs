@@ -1,18 +1,19 @@
 //! MCP server that exposes a folder of Agent Skills (SEP-2640) over
 //! Streamable HTTP.
 //!
-//! The server does no authentication. On Lambda an API Gateway JWT authorizer
-//! checks every `/mcp` call before it arrives; the app only logs the claims
-//! the gateway passes on. With Entra settings it also serves the OAuth login
-//! routes.
+//! The server does no authentication. A cloud gateway checks every `/mcp` call
+//! before it arrives; the app only logs the caller identity extracted by the
+//! configured [`CallerExtractor`]. With Entra settings it also serves the OAuth
+//! login routes.
 //!
-//! The crate is split into a library (this file) and a thin binary so that
-//! integration tests can build the exact same router the Lambda runs.
+//! Cloud-specific skill sources, caller extraction, and platform limits live in
+//! separate binary crates (such as `skills-server` for AWS Lambda).
 
 mod bundle;
 mod caller;
 mod catalog;
 mod entra;
+pub mod env;
 mod filter;
 mod http;
 mod keys;
@@ -26,14 +27,15 @@ use std::{path::Path, sync::Arc};
 
 use crate::bundle::Bundles;
 pub use crate::bundle::{BundleConfig, SigningKey};
-use crate::caller::{Caller, record_caller};
+use crate::caller::record_caller;
+pub use crate::caller::{Caller, CallerExtractor};
 pub use crate::catalog::Catalog;
 use crate::entra::Entra;
 pub use crate::entra::EntraConfig;
 use crate::filter::{RequestFilter, Visible};
 use crate::http::{BaseUrl, require_base_url};
 pub use crate::refresh::{ArchiveConfig, MAX_ARCHIVES, RefreshConfig, Refresher};
-pub use crate::source::{BoxFuture, Discovery, Fetched, S3Prefix, S3Source, SkillSource};
+pub use crate::source::{BoxFuture, Discovery, Fetched, SkillSource, is_archive_key, unpack};
 use crate::validate::Limits;
 use axum::{
     Json, Router,
@@ -311,7 +313,7 @@ impl AllowedHosts {
 }
 
 /// Runtime configuration for [`build_router`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppConfig {
     /// Entra settings for the OAuth login routes. Without them, none are mounted.
     pub entra: Option<EntraConfig>,
@@ -319,24 +321,31 @@ pub struct AppConfig {
     pub allowed_hosts: AllowedHosts,
     /// How `/bundle` URLs are signed. Always on.
     pub bundle: BundleConfig,
+    /// Extracts verified caller identity from gateway headers for usage logs.
+    pub caller_extractor: Arc<dyn CallerExtractor>,
 }
 
 /// Load the skills and the optional `skillset.yaml` from `dir`, as the one
 /// skill set. Call once at startup.
-pub fn load_catalog(dir: &Path) -> anyhow::Result<Arc<Catalog>> {
+pub fn load_catalog(dir: &Path, max_bundle_bytes: u64) -> anyhow::Result<Arc<Catalog>> {
     let limits = Limits {
         multi: false,
         max_bytes: u64::MAX,
+        max_bundle_bytes,
     };
     Ok(Arc::new(Catalog::from_dirs(&[dir.to_path_buf()], &limits)?))
 }
 
 /// Load several directories, each one skill set with a `skillset.yaml` of its
 /// own, and check that no skill is in more than one. Call once at startup.
-pub fn load_catalogs(dirs: &[std::path::PathBuf]) -> anyhow::Result<Arc<Catalog>> {
+pub fn load_catalogs(
+    dirs: &[std::path::PathBuf],
+    max_bundle_bytes: u64,
+) -> anyhow::Result<Arc<Catalog>> {
     let limits = Limits {
         multi: true,
         max_bytes: u64::MAX,
+        max_bundle_bytes,
     };
     Ok(Arc::new(Catalog::from_dirs(dirs, &limits)?))
 }
@@ -390,7 +399,10 @@ pub fn build_router(
         })
         .transpose()?;
     let protected = protected
-        .route_layer(middleware::from_fn(record_caller))
+        .route_layer(middleware::from_fn_with_state(
+            config.caller_extractor,
+            record_caller,
+        ))
         .route_layer(middleware::from_fn_with_state(
             allowed_hosts,
             require_base_url,

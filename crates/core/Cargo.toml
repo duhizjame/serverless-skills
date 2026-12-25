@@ -1,0 +1,50 @@
+[package]
+name = "skills-server-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.cargo-machete]
+# Used only by the code build.rs generates, which cargo-machete does not scan.
+ignored = ["json-serde", "regress", "serde"]
+
+[lib]
+name = "skills_server_core"
+path = "src/lib.rs"
+
+[dependencies]
+rmcp = { version = "3.13", default-features = false, features = ["server", "skills-fs", "transport-streamable-http-server"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+axum = "0.8"
+anyhow = "1"
+subtle = "2"
+tracing = "0.1"
+flate2 = "1.1.11"
+tar = { version = "0.4.46", default-features = false }
+globset = "0.4.22"
+unicode-normalization = "0.1"
+percent-encoding = "2"
+yaml_serde = "0.10.7"
+# Needed by the code build.rs generates from schemas/skillset.v1.schema.json.
+regress = "0.12"
+json-serde = "1.1.1"
+serde_path_to_error = "0.1.20"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# Mozilla root store for reqwest: trusted roots do not depend on the host.
+webpki-root-certs = "1"
+hmac = "0.13"
+sha2 = "0.11"
+
+[build-dependencies]
+typify = { version = "0.11.0", default-features = false }
+serde_json = "1"
+prettyplease = "0.3"
+syn = "3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

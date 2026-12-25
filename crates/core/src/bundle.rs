@@ -32,10 +32,6 @@ use crate::{
 /// Shortest accepted signing key.
 const MIN_KEY_BYTES: usize = 32;
 
-/// Largest bundle the server offers. A Lambda proxy response caps a buffered
-/// response at 6 MB, and base64 makes the body a third larger.
-const MAX_BUNDLE_BYTES: u64 = 4_500_000;
-
 /// HMAC key for bundle URLs. `Debug` redacts it, so it never reaches the logs.
 #[derive(Clone)]
 pub struct SigningKey(Arc<[u8]>);
@@ -246,10 +242,10 @@ fn archive(set: &Skillset, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
     Ok(Some(tar.into_inner()?.finish()?))
 }
 
-/// Names of the members of `set` whose bundle is over [`MAX_BUNDLE_BYTES`],
-/// each logged as a warning. Only a skill with more file bytes than that is
-/// compressed to find out.
-pub(crate) fn oversized(set: &Skillset) -> HashSet<String> {
+/// Names of the members of `set` whose bundle is over `max_bytes`, each logged
+/// as a warning. Only a skill with more file bytes than that is compressed to
+/// find out.
+pub(crate) fn oversized(set: &Skillset, max_bytes: u64) -> HashSet<String> {
     let mut names = HashSet::new();
     for skill in &set.members {
         let name = skill.frontmatter.name.as_str();
@@ -257,7 +253,7 @@ pub(crate) fn oversized(set: &Skillset) -> HashSet<String> {
             continue;
         };
         let stored: u64 = listed.iter().map(|f| f.size).sum();
-        if stored <= MAX_BUNDLE_BYTES {
+        if stored <= max_bytes {
             continue;
         }
         // A bundle that cannot be built is reported by its download.
@@ -265,12 +261,12 @@ pub(crate) fn oversized(set: &Skillset) -> HashSet<String> {
             continue;
         };
         let bytes = u64::try_from(bundle.len()).unwrap_or(u64::MAX);
-        if bytes > MAX_BUNDLE_BYTES {
+        if bytes > max_bytes {
             tracing::warn!(
                 skill = %name,
                 archive = %set.id,
                 bytes,
-                max_bytes = MAX_BUNDLE_BYTES,
+                max_bytes,
                 "skill bundle too large to download"
             );
             names.insert(name.to_owned());
@@ -283,7 +279,7 @@ pub(crate) fn oversized(set: &Skillset) -> HashSet<String> {
 enum Advice {
     /// Download them as one bundle.
     Download,
-    /// Do not: the bundle is over [`MAX_BUNDLE_BYTES`].
+    /// Do not: the bundle exceeds the platform's response limit.
     TooLarge,
 }
 
@@ -396,6 +392,7 @@ mod tests {
         let limits = crate::validate::Limits {
             multi: false,
             max_bytes: u64::MAX,
+            max_bundle_bytes: u64::MAX,
         };
         let catalog = Catalog::from_dirs(&[tmp.path().into()], &limits).unwrap();
         Bundles::new(
